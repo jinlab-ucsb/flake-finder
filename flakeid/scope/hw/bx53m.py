@@ -106,6 +106,7 @@ class BX53MCore:
         else:
             from . import dp22
             cam = dp22.DP22(stream_dir=self.stream_dir or dp22.STREAM_DIR)
+            cam.leave_wb = self.wb_gains        # (left in the camera on close: what Stream then shows, 2.07 / 1 / 1)
         try:
             if self.raw:
                 cam.set_white_balance(1.0, 1.0, 1.0)

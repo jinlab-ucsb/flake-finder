@@ -33,6 +33,32 @@ tools\bx53m\run_scanner.bat
 About 2 s per 10x tile and 7 s per 100x picture: the 0.56 cm² test chip is 99 tiles and, with everything photographed,
 about 250 pictures, so roughly 35 minutes.
 
+## Live view, setup and calibration
+
+Everything this microscope needs is in the scanner's window; `run_flakeid.bat` is not needed (it still works). Each of
+these runs as its own job, one at a time, with its output in the window's log:
+
+- **Live view...**: the camera, stage arrows, focus Up / Down, autofocus, exposure and the picture tools, and buttons
+  that turn the nosepiece (the nosepiece has no hand switch). A turn goes as in a scan: the focus is lowered by
+  `nosepiece_retract_um` before the 50x / 100x (asked first), the light set again, and from 100x back to 10x the focus
+  moved by `focus_offset_um`. Use it to put the right objective in and focus before a calibration. It opens on its
+  own (its messages go to the scanner's log); if it fails, a log window shows why.
+- **Check the hardware (nothing moves)**: opens the stage, the camera and the nosepiece as a scan does and reports.
+- **Setup and calibration...**: the steps in the order a new setup needs them, each with what is set now (e.g.
+  "NOT DONE", or which objectives the focus limit was saved for):
+
+  | step | what moves | writes |
+  |---|---|---|
+  | 1. Focus limit (`hw.zcal`, its own window) | Z, by you with its buttons | the stage's software Z limits |
+  | 2. Pixel → stage matrix `M` (`hw.calibrate`) | the stage, by the step (150 µm) in X and Y and back | `M` |
+  | 3. 10x → 100x offset (`hw.offset100`) | focus and nosepiece (100x and back) | `offset_100x_um`, `focus_offset_um`, `ratio_100x` |
+  | 4. Flat field, 10x or 100x per oxide (`hw.flatfield`) | the stage over a grid; the lamp off for the dark frames | `flat10` / `flat100` |
+  | 5. Objective offsets (the original program's job; for NiPS3's 50x) | stage, focus and nosepiece, guided by its window | `objective_offsets` |
+  | Other jobs | – | opens the original program's start screen: re-image, remeasure, device photos, 10x scan only, scale bar calibration |
+
+  The steps that move something show what will move and what must be ready, and run only after OK (the tools' own
+  "type yes" questions are answered by that). The settings are read again after each step.
+
 ## What "wanted" means: nothing is thrown away at 10x
 
 At 10x a patch of glue can look like a thin flake and the thickness is only as good as the colour model, so the 10x
@@ -90,6 +116,46 @@ marks* downloads them as a labels file; `tools\fit_real100.py` trains the sorter
   is clear (`flakeid/gscan/colour100.py`); the card says so. Where the 100x colour alone disagrees with a single 10x
   reading, the card says "check by eye" and both values count for the sorting.
 
+## NiPS3
+
+Choose **nips3** as the material. The thickness, size, cleanliness and glue boxes are then replaced by:
+
+| box | meaning |
+|---|---|
+| Layers | a flake gets a 100x picture when it has a connected terrace of these layer numbers (1–4; default 1 to 3). From the 50x raw colour; the calibration (`flakeid/profiles/nips3_layers.json`) was measured on a reference flake for 1–3 layers (2026-11-23); 4L is not calibrated, so 4 finds nothing yet |
+| Terrace area: at least | the area that terrace needs, µm² (default 5) |
+| 100x pictures: at most | per chip, fewest layers first, then the largest terrace (default 30). 0 = no 100x step |
+
+The scan is the original program's NiPS3 scan: the outline and focus points at 10x, then the 50x objective turned in,
+its own focus points, the 50x tiles (5 % overlap), the analysis `flakeid.nips3` following the tiles, and the 100x
+pictures of the flakes chosen above. When it ends, each chip's **candidates page** opens
+(`C:\FlakeScans\results\<scan>\<chip>\index.html`): every 1–4 layer region found, any size, with crops, layer areas,
+stage positions (50x, 10x and 100x) and the 100x pictures; it has its own layer and area filters. NiPS3 scans are not
+sorted (no wanted / glue groups): *Sort again* and *Open its results* open the candidates page. A scan is all NiPS3 or
+none.
+
+The calibration is no longer provisional for 1–3 layers: measured on a reference flake (2026-11-23); 4L is not calibrated.
+
+**Size and time** (measured 2026-11-23 / 12-03): ~2,900 50x tiles per cm² at 0.73 s each, so about **0.6 hours of
+tiles per cm²**, plus the focus points (16 per cm², ~15 s each). The 50x tiles are written losslessly compressed
+(`tile_compression` "zlib": 4.1 MB a tile with its colour preview, **~12 GB per cm²**). For large chips set
+`"nips3_keep_raw": "candidates"` in `scan_settings.json`: a tile in which nothing is found loses its raw frame as soon
+as it is analysed (its metadata, a half-size preview and its piece of the chip map stay), so the disk holds only the
+tiles with candidates (~10 % on a debris-rich chip, **~1.5 GB per cm²**); `"targets"` keeps only the tiles of the
+100x flakes. A re-analysis (a new calibration) then only sees the kept tiles; the flat field it needs is saved beside
+the tiles (`nips3_flat.npz`).
+
+**Long scans:** every 150 tiles (~2 minutes; `scan_refocus_every`) a short autofocus on the tile in view checks the
+focus, and the remaining tiles follow any drift beyond 0.3 µm (logged as "focus check"). Several polygons are also
+fine: each gets its own focus points just before its tiles.
+
+**Finding the flakes again:** the candidates page starts with a **chip map** (`chip_map.jpg`): the whole scanned area
+put together from the tiles, as Stream shows the camera, with a millimetre grid in 10x stage coordinates, every
+candidate as a dot in its layer colour and the 100x flakes circled and numbered as on the page. The page gives each
+flake's stage positions (50x, 10x, 100x), a crop and the whole 50x tile (Stream colours, layer outlines) and its
+100x picture. Stage positions only hold while the chip stays on the stage; once it is taken off, find the flakes on
+the chip map by the landmarks around them.
+
 ## Known limits
 
 - Thickness is not checked against AFM. On the test chip the 10x and 100x colours agree within 5 nm for 61 of 70
@@ -122,8 +188,10 @@ marks* downloads them as a labels file; `tools\fit_real100.py` trains the sorter
 | | |
 |---|---|
 | [flakeid/gscan/app.py](../flakeid/gscan/app.py) | the window |
-| [flakeid/gscan/criteria.py](../flakeid/gscan/criteria.py) | the criteria, the scan settings that follow from them, the sorting rule |
+| [flakeid/gscan/criteria.py](../flakeid/gscan/criteria.py) | the criteria, the scan settings that follow from them (NiPS3 too), the sorting rule |
+| [flakeid/nips3/](../flakeid/nips3/) | the NiPS3 analysis and candidates page (`python -m flakeid.nips3`) |
 | [flakeid/gscan/engine.py](../flakeid/gscan/engine.py) | one scan job through the original program's `Scanner` |
+| [flakeid/gscan/live.py](../flakeid/gscan/live.py) | the live view with the objective buttons (its own process) |
 | [flakeid/gscan/collect.py](../flakeid/gscan/collect.py) | joins pictures to 10x regions, judges, sorts |
 | [flakeid/gscan/colour100.py](../flakeid/gscan/colour100.py) | the 100x colour check; profile `bx53m_dp22_raw_led_100x` |
 | [flakeid/gscan/page.py](../flakeid/gscan/page.py) | the results page |

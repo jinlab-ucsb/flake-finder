@@ -13,6 +13,12 @@ thin end is never cut.  After the 100x pictures every flake is sorted (collect.c
     doubtful   the real / glue sorter is not sure (probability between DOUBT and the cut)
     glue       tape residue
 
+NiPS3 (material "nips3") is different: its chips are tiled with the 50x objective and analysed by flakeid.nips3 (layer
+numbers from the contrast), and the criteria are the layers and the terrace area that earn a flake a 100x picture
+(nips3_layers_min .. nips3_layers_max, nips3_min_um2, at most nips3_max_pictures per chip).  The results are the
+NiPS3 candidates pages (one per chip), not the sorted page below; the thickness / size / cleanliness / glue values
+are not used.
+
 Nothing is deleted: a scan can be sorted again with other criteria (the window's "Sort again"; no microscope needed),
 and the results page has the same boxes to try values on the spot.
 """
@@ -43,6 +49,11 @@ class Criteria:
     pictures_per_cm2: float = 600.0     # at most this many 100x pictures per cm2 of chip (the best-scoring first)
     skip_thick_at_10x: bool = False     # 10x: flakes clearly thicker than the window are not photographed (faster)
     copy_to: str = ""                   # a folder the results are copied to at the end ("" = they stay on this PC)
+    # NiPS3 (material "nips3": the 50x scan, flakeid.nips3): which flakes get a 100x picture
+    nips3_layers_min: int = 1           # a connected terrace of nips3_layers_min .. nips3_layers_max layers (1-4)
+    nips3_layers_max: int = 3
+    nips3_min_um2: float = 5.0          # ... of at least this area, um2
+    nips3_max_pictures: int = 30        # at most this many 100x pictures per chip (fewest layers, then largest first)
 
     def clean(self):
         """The values put in order (a typed minimum above the maximum, a share above 1 ...)."""
@@ -60,10 +71,18 @@ class Criteria:
         c.pictures_per_cm2 = max(1.0, float(c.pictures_per_cm2))
         c.thin_max_targets = max(0, int(c.thin_max_targets))
         c.material = str(c.material).lower().strip() or "hbn"
+        lo, hi = (max(1, min(4, int(round(float(v))))) for v in (c.nips3_layers_min, c.nips3_layers_max))
+        c.nips3_layers_min, c.nips3_layers_max = min(lo, hi), max(lo, hi)
+        c.nips3_min_um2 = max(0.0, float(c.nips3_min_um2))
+        c.nips3_max_pictures = max(0, int(c.nips3_max_pictures))
         return c
 
     def describe(self):
         c = self.clean()
+        if c.material == "nips3":
+            lay = f"{c.nips3_layers_min}" if c.nips3_layers_min == c.nips3_layers_max else f"{c.nips3_layers_min}-{c.nips3_layers_max}"
+            return (f"NiPS3 on {c.oxide_nm:g} nm oxide, 50x scan; 100x pictures of flakes with a connected {lay}-layer terrace "
+                    f"of at least {c.nips3_min_um2:g} um2 (at most {c.nips3_max_pictures} per chip)")
         return (f"{c.material} {c.thickness_min_nm:g}-{c.thickness_max_nm:g} nm, flat area "
                 + (f"{c.size_min_um:g}-{c.size_max_um:g} um" if c.size_max_um else f"{c.size_min_um:g} um or more") + " across, "
                 + (f"at least {c.clean_min * 100:.0f} % clean" if c.clean_min else "any cleanliness")
@@ -88,6 +107,17 @@ def scan_settings(c: Criteria, run_name: str) -> dict:
     """The original scan program's settings (flakeid/scope/settings.py) for one scan with these criteria: generous at
     10x (see the module text), every question that has an answer here answered, the pictures kept for sorting."""
     c = c.clean()
+    if c.material == "nips3":
+        # (the original program's NiPS3 scan: 10x outline and focus, the 50x tiles, flakeid.nips3, its 100x targets)
+        return dict(
+            mode="multi", ask_mode=False, chip_type="polygon", run_name=run_name,
+            material="nips3", oxide_nm=float(c.oxide_nm),
+            ask_results_folder=False, copy_results_to=c.copy_to or "", ask_chip_notes=False,
+            export_in_background=False,
+            nips3_100x=c.nips3_max_pictures > 0, nips3_target_layers=[c.nips3_layers_min, c.nips3_layers_max],
+            nips3_target_min_um2=float(c.nips3_min_um2), nips3_max_targets=int(c.nips3_max_pictures),
+            keep_tiles=True,
+        )
     d = dict(
         mode="multi", ask_mode=False, chip_type="polygon", run_name=run_name,
         material=c.material, oxide_nm=float(c.oxide_nm),

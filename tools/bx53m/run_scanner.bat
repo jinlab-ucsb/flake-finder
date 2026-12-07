@@ -5,7 +5,9 @@ rem
 rem   run_scanner.bat                     the scanner's window
 rem   run_scanner.bat sort RUN [...]      sort a finished scan again without the window (python -m flakeid.gscan.collect)
 rem
-rem The original scan program is still there: run_flakeid.bat (also for: check, calibrate, zcal, flat fields).
+rem Everything for this microscope is in its window: the scan (hBN, graphite, NiPS3), the live view, and under
+rem "Setup and calibration..." the focus limit, M, 10x -> 100x offset, flat fields, objective offsets
+rem and the original program (its other jobs).  run_flakeid.bat still works on its own.
 setlocal
 set ROOT=%~dp0..\..
 set PYTHONUTF8=1

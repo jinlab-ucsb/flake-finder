@@ -339,7 +339,12 @@ def _main(argv=None):
         ui.microscope = Microscope(core, a.cfg, corelog=corelog)
         # one job after the other: each with fresh settings (a run changes its copy: names, folders, ...)
         # (settings read again for every job: a new flat field adopted in one job is used by the next)
-        ui.run(lambda: Scanner(core, load(a.settings, **ov), ui))
+        if a.mode:
+            # (a job named on the command line runs once; the window stays for its log until closed.  As a factory it
+            # was started again after every finish: a --mode targets job imaged its flakes over and over, 2026-11-23)
+            ui.run(Scanner(core, load(a.settings, **ov), ui))
+        else:
+            ui.run(lambda: Scanner(core, load(a.settings, **ov), ui))
     return 0
 
 

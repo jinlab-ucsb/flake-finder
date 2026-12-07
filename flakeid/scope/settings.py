@@ -232,7 +232,56 @@ class Settings:
                                            # Nth tile, the last and any that raised; the others are recorded where they were
                                            # sent (two controller round trips saved per tile; 1 = every tile, as before)
     background_save: bool = True           # tiles: written by a thread while the stage moves on
-    ui_theme: str = "dark"                 # windows: "dark" / "light" (Sun Valley, sv-ttk) or "native" (Windows' own look)
+    # each tile's colour.jpg (save_colour, for people to look at; nothing reads it): "camera" = the camera's own colour
+    # picture (the DP22 leaves raw mode for it: 1.28 s a tile, over half of the 10x scan's 2.1 s on 2026-11-20);
+    # "raw" = rendered from the raw frame by the tile writer (white balance wb_gains, sRGB tone curve), no camera
+    # time; "off" = none.  The 100x pictures' colour copies stay the camera's
+    tile_colour: str = "raw"
+    # disk space (20261120_run_2 stopped with the disk full mid-scan): each piece's tiles are checked against the free
+    # space before its scan (asked when short) and the scan stops when less than min_free_gb is left
+    min_free_gb: float = 3.0
+    # high-magnification tile scans (NiPS3, 2026-11-23: monolayers ~3 um across at ~9 % green contrast).  Pieces of
+    # material "nips3" are scanned with nips3_objective: the outline and the 10x focus points as usual, then that
+    # objective is turned in, the focus points are measured again with it (scan_focus_per_cm2 of the area, at least
+    # 5; autofocus af_scan around the 10x focus + the objectives' focus offset), and the tiles taken with it at
+    # scan_overlap.  The objective's pixel matrix and XY / focus offset from 10x: objective_offsets (start screen
+    # "Objective offsets"), else nominal (10x M scaled by the magnification; no XY offset; focus as 100x - 10x)
+    nips3_objective: str = "50x"
+    # ... and the good flakes then imaged at 100x (2026-11-23): the analysis writes <piece>_targets.csv with every
+    # flake that has a connected terrace of nips3_target_layers (1-3L) of nips3_target_min_um2 or more (at most
+    # nips3_max_targets, the fewest layers first), the scan's usual 100x step images them, and the pictures go on the
+    # candidates page.  False: the 50x scan only
+    nips3_100x: bool = True
+    # high-magnification (NiPS3) tiles written losslessly compressed: "zlib" (2026-12-03: 5.53 -> 3.78 MB a 50x tile,
+    # read by OpenCV / tifffile as before); "" = uncompressed.  The 10x tiles are left as they were
+    tile_compression: str = "zlib"
+    # NiPS3: which raw 50x tiles are kept once a piece is analysed: "all"; "candidates" (only tiles with a reported
+    # region, ~10 % of them; the others keep their metadata and a small colour preview, enough for the chip map);
+    # "targets" (only tiles with a flake chosen for 100x).  A re-analysis (new calibration) only sees the kept ones
+    nips3_keep_raw: str = "all"
+    # after the 100x pictures, a 5x picture around every flake imaged at 100x, to find it again by eye (Scanner.
+    # overview_5x): "nips3" (NiPS3 pieces), "all", "off".  ~3 s a picture, flakes within the middle overview_5x_share of
+    # a 5x field share one; needs the 5x in objective_positions and its offsets from the 10x (objective_offsets)
+    overview_5x: str = "nips3"
+    overview_5x_share: float = 0.6
+    # bx53m: beside each 100x and 5x colour picture a copy as Olympus Stream saves its pictures (<file>_stream.png:
+    # turned as Stream shows the camera, Stream's "Magnification" label and boxed scale bar, nothing else drawn on it;
+    # flakeid.scope.stream_look)
+    stream_pictures: bool = False
+    stream_rotate_180: bool = True          # ... Stream shows this camera's picture turned 180 deg
+    # NiPS3 50x tiles: every this many tiles the focus is checked by a short autofocus on the tile in view (a tile with
+    # nothing to focus on is skipped; the next one is tried) and the rest of the piece's tiles follow any drift beyond
+    # 0.3 um (capped at scan_refocus_max_um).  Long scans: the 50x depth of field is ~1 um.  0 = never
+    scan_refocus_every: int = 150
+    scan_refocus_max_um: float = 4.0
+    af_scan_check: tuple = (3.0, 0.5, 0.8, 0.2, 0.9)
+    nips3_target_layers: tuple = (1, 3)    # (min, max) layer number, 1-4 (the glovebox scanner's "Layers" boxes)
+    nips3_target_min_um2: float = 5.0
+    nips3_max_targets: int = 30
+    scan_overlap: float = 0.05              # (flakes of a few um: a few um of overlap is enough)
+    scan_focus_per_cm2: float = 16.0
+    af_scan: tuple = (10.0, 1.0, 1.5, 0.25, 0.9)
+    ui_theme: str = "dark"                # windows: "dark" / "light" (Sun Valley, sv-ttk) or "native" (Windows' own look)
     af_retries: int = 2
     # targets / 100x
     targets_csv: str = ""
@@ -647,7 +696,7 @@ HARDWARE_DEFAULTS = {
         # raw mode: linear 12-bit frames with the black level at 128, as the XC10's (hw/bx53m.py), and beside each saved
         # one the camera's own colour picture as Olympus Stream shows it: white balance 2.07 / 1 / 1 and the exposure
         # Stream's auto exposure gives (25 ms at 10x on empty 285 nm substrate, median green 124 of 255: colour_target)
-        camera_raw=True, save_colour=True, wb_gains=(2.07, 1.0, 1.0),
+        camera_raw=True, save_colour=True, wb_gains=(2.07, 1.0, 1.0), stream_pictures=True,
         residue_ring_solidity=0.85,             # a clean thin flake beside glue is not residue (raw_3 picture 21)
         profile_raw="bx53m_dp22_raw_led",       # LED colour model fitted to one hBN chip (2026-11-16): not checked against AFM
         # raw frames: the substrate's green at 20 % of full scale (blue is 2.3x green on 285 nm oxide: 47 %, and a flake

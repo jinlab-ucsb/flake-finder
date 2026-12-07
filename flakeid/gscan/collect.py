@@ -68,17 +68,33 @@ def find_run(run, root="C:/FlakeScans"):
 
 
 def runs(root="C:/FlakeScans"):
-    """The run files of root that have 100x pictures, newest first: [(run name, path, pieces)]."""
+    """The run files of root that have 100x pictures (or, NiPS3, tiles), newest first: [(run name, path, pieces)]."""
     out = []
     for p in sorted(Path(root).glob("*_run_*.json"), key=lambda q: -q.stat().st_mtime):
         try:
             man = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        names = [q["name"] for q in man.get("pieces", []) if (p.parent / f"{q['name']}_100x").is_dir()]
+        names = [q["name"] for q in man.get("pieces", []) if (p.parent / f"{q['name']}_100x").is_dir()
+                 or (str(q.get("material", "")).lower() == "nips3" and any(p.parent.glob(f"{q['name']}_tiles*")))]
         if names:
             out.append((p.stem, p, names))
     return out
+
+
+def nips3_pages(run_file, results=None):
+    """A NiPS3 run's candidates pages (flakeid.nips3: <results>/<piece>/index.html, those written), or None when the run
+    has no NiPS3 pieces (it is sorted as usual).  results: the run's results folder (default <its folder>/results/<run>)."""
+    p = Path(run_file)
+    try:
+        man = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    names = [q["name"] for q in man.get("pieces", []) if str(q.get("material", "")).lower() == "nips3"]
+    if not names:
+        return None
+    base = Path(results) if results else p.parent / "results" / p.stem
+    return [base / n / "index.html" for n in names if (base / n / "index.html").is_file()]
 
 
 def _piece_results(results, terraces_from, name):
@@ -325,7 +341,7 @@ def main(argv=None):
     from . import criteria as C
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("run")
-    ap.add_argument("--root", default=None, help="the scans' folder (default: the run file's, else C:/FlakeScans)")
+    ap.add_argument("--root", default=None, help="the scans' folder (default: the run file's, else the setting local_root)")
     ap.add_argument("--criteria", help="a criteria file (default: <root>/scanner_criteria.json, the window's)")
     ap.add_argument("--results")
     ap.add_argument("--terraces-from")
@@ -334,7 +350,7 @@ def main(argv=None):
     ap.add_argument("--settings", help="the scan settings file (the 10x -> 100x offset, the 100x flat fields)")
     ap.add_argument("--open", action="store_true", help="open the page when done")
     a = ap.parse_args(argv)
-    run = find_run(a.run, a.root or "C:/FlakeScans")
+    run = find_run(a.run, a.root or local_root(a.settings))
     root = Path(a.root) if a.root else run.parent
     crit = C.load(a.criteria or root / "scanner_criteria.json")
     offset, flat100 = scan_calibration(a.settings)
@@ -344,6 +360,17 @@ def main(argv=None):
         import webbrowser
         webbrowser.open((out / "index.html").as_uri())
     return 0
+
+
+def local_root(settings_file=None):
+    """The scans' folder: the setting local_root of the scan settings file (default: scan_settings.json in the program
+    folder), else C:/FlakeScans."""
+    from ..scope.settings import load
+    p = Path(settings_file) if settings_file else Path(__file__).resolve().parents[2] / "scan_settings.json"
+    try:
+        return str(load(str(p)).local_root or "C:/FlakeScans") if p.is_file() else "C:/FlakeScans"
+    except Exception:
+        return "C:/FlakeScans"
 
 
 def scan_calibration(settings_file=None):

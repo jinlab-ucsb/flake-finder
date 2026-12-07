@@ -128,6 +128,15 @@ class DP22:
         except Exception:
             self.close()
             raise
+        # (the camera as it was found: put back on close, so that Olympus Stream - which may not set everything again
+        # when it connects - finds it as before; 2026-12-03, Stream's picture looked different after our runs)
+        self._found = {}
+        for key, fn in (("wb_mode", self.white_balance_mode), ("wb_gains", self.white_balance_gains),
+                        ("exp_mode", self.exposure_mode)):
+            try:
+                self._found[key] = fn()
+            except Exception:
+                pass
 
     # -- internals ---------------------------------------------------------
 
@@ -258,8 +267,38 @@ class DP22:
 
     # -- teardown ------------------------------------------------------------
 
+    def restore(self):
+        """The camera's own picture mode and tone curve, the white balance leave_wb (the lab's, set by the core;
+        else the one it had when opened) and the exposure mode it had (each step on its own: one refused does not stop
+        the others)."""
+        f = getattr(self, "_found", {}) or {}
+        steps = [("colour picture, default tone curve", lambda: self.set_mode(False, CONTRAST_DEFAULT))]
+        leave = getattr(self, "leave_wb", None)
+        if leave:
+            # (the lab's white balance, not the one found: after a power cycle the camera comes up in mode 0 with
+            # 1.55 / 1 / 1.67, which Stream then uses - blue boosted until it clips and green is crushed, 2026-12-03)
+            steps.append(("white balance gains", lambda: self.set_white_balance(*leave, mode=2)))
+        else:
+            if "wb_gains" in f:
+                steps.append(("white balance gains", lambda: self.set_white_balance(*f["wb_gains"], mode=2)))
+            if "wb_mode" in f:
+                steps.append(("white balance mode", lambda: self._ok(self._dll.CAM_WB_SetModeEx(self._h, 1, int(f["wb_mode"])),
+                                                                     "set white balance mode")))
+        if f.get("exp_mode") == EXPOSURE_AUTO:
+            steps.append(("auto exposure", lambda: self.set_auto_exposure(True)))
+        for what, fn in steps:
+            try:
+                fn()
+            except Exception:
+                pass
+
     def close(self):
         if self._h:
+            self.stop_live()
+            try:
+                self.restore()
+            except Exception:
+                pass
             self.stop_live()
             time.sleep(0.2)  # let an in-flight frame callback finish
             self._dll.CAM_DeleteCameraEx(self._h, 1)

@@ -2186,6 +2186,7 @@ class TkUI:
         return self._ask(lambda done: self._piece_info(title, what, mat, ox, done))
 
     RHOMBO_MAT = "graphite: rhombohedral"
+    NIPS3_MAT = "NiPS3 (50x scan)"
 
     def _piece_info(self, title, what, mat, ox, done, parent=None):
         # graphite: rhombohedral (Avram, 2026-10-28): graphite on 285 nm SiO2, the standard for rhombohedral flakes; the
@@ -2195,8 +2196,8 @@ class TkUI:
         w = self._dialog(title)
         ttk.Label(w, text=what).grid(row=0, column=0, columnspan=2, padx=12, pady=(12, 6), sticky="w")
         ttk.Label(w, text="Material:").grid(row=1, column=0, padx=12, sticky="w")
-        cb = ttk.Combobox(w, values=["hBN", "graphite", self.RHOMBO_MAT], state="readonly", width=22)
-        cb.current(0 if mat != "graphite" else 2 if float(ox) >= MIN_OXIDE_NM else 1)
+        cb = ttk.Combobox(w, values=["hBN", "graphite", self.RHOMBO_MAT, self.NIPS3_MAT], state="readonly", width=22)
+        cb.current(3 if mat == "nips3" else 0 if mat != "graphite" else 2 if float(ox) >= MIN_OXIDE_NM else 1)
         cb.grid(row=1, column=1, padx=12, pady=4, sticky="w")
         ttk.Label(w, text="Oxide (SiO2) thickness, nm:").grid(row=2, column=0, padx=12, sticky="w")
         e = ttk.Entry(w, width=10)
@@ -2208,7 +2209,11 @@ class TkUI:
         err.grid(row=4, column=0, columnspan=2)
 
         def picked(*_):
-            if cb.get() == self.RHOMBO_MAT:
+            if cb.get() == self.NIPS3_MAT:
+                hint.configure(text="NiPS3: the chip is tiled with the high-magnification objective (setting nips3_objective, "
+                                    "50x) for few-layer flakes of a few um; flakeid.nips3 lists the 1-3 layer candidates and "
+                                    "the good ones are imaged at 100x. A run is all NiPS3 or none.")
+            elif cb.get() == self.RHOMBO_MAT:
                 e.delete(0, "end")
                 e.insert(0, f"{OXIDE_NM:g}")
                 hint.configure(text=f"Rhombohedral screening: thin graphite (3-25 layers) is outlined and scored by the size "
@@ -2226,7 +2231,7 @@ class TkUI:
                 err.configure(text="Enter the oxide thickness in nm (for example 90 or 285).")
                 return
             rh = cb.get() == self.RHOMBO_MAT
-            mat_ = "graphite" if cb.get() != "hBN" else "hbn"      # (read before the window is destroyed)
+            mat_ = "nips3" if cb.get() == self.NIPS3_MAT else "graphite" if cb.get() != "hBN" else "hbn"   # (read before the window is destroyed)
             if rh and v < MIN_OXIDE_NM:
                 err.configure(text=f"Rhombohedral screening needs {OXIDE_NM:g} nm SiO2; for graphite on {v:g} nm choose graphite.")
                 return

@@ -101,6 +101,18 @@ class StageLimit(Exception):
 def f1(v): return f"{v:.1f}"
 def f2(v): return f"{v:.2f}"
 def f3(v): return f"{v:.3f}"
+
+def dur(sec):
+    """A duration for people: "3 h 12 min", "12 min", "40 s"."""
+    sec = max(0.0, float(sec))
+    if sec >= 3600:
+        return f"{int(sec // 3600)} h {int(sec % 3600 // 60):02d} min"
+    return f"{int(round(sec / 60))} min" if sec >= 90 else f"{int(round(sec))} s"
+
+def clock(sec_from_now):
+    """The clock time that many seconds from now: "18:40" ("tomorrow 02:10" past midnight)."""
+    t = datetime.datetime.now() + datetime.timedelta(seconds=max(0.0, float(sec_from_now)))
+    return ("tomorrow " if t.date() > datetime.date.today() else "") + t.strftime("%H:%M")
 def pad3(v): return f"{int(v):03d}"
 def safe_name(s): return re.sub(r"[^A-Za-z0-9_.-]", "_", s.strip())
 def isnan(v): return v != v
@@ -691,6 +703,11 @@ def share_layout(run_dir, results_dir, run_label, names, dst):
         for f in sorted(res.iterdir()):
             if f.is_file():
                 pairs.append((f, dst / f.name))             # analysis_log.txt
+            elif f.name in names and (f / f"{f.name}_nips3.json").is_file():
+                # (a NiPS3 piece: its candidates page folder is what people open: at the top, as a viewer)
+                pairs += _tree_pairs(f, dst / f.name)
+                if (f / "index.html").is_file():
+                    viewers[f.name] = dst / f.name / "index.html"
             elif f.name in names:
                 for g in sorted(f.iterdir()):
                     if g.is_dir() and g.name.endswith("_viewer"):
@@ -809,6 +826,21 @@ def copy_parallel(pairs, workers=8, progress=None):
     return nb
 
 
+def analysis_env():
+    """The environment of the analysis processes: this one's, UTF-8, and the user's own site-packages kept visible when
+    this program uses them (started like the desktop shortcut, flakeid.scope.__main__ sets PYTHONNOUSERSITE; on the
+    glovebox PC OpenCV is in the user's site: the analysis died with "No module named 'cv2'", 2026-11-23)."""
+    env = dict(os.environ, PYTHONUTF8="1")
+    try:
+        import site
+        us = site.getusersitepackages()
+        if any(str(p).startswith(str(us)) for p in sys.path):
+            env.pop("PYTHONNOUSERSITE", None)
+    except Exception:
+        env.pop("PYTHONNOUSERSITE", None)
+    return env
+
+
 class TileWriter:
     """Writes tiles (TIFF, then metadata.txt: the analysis takes a tile once its metadata.txt is there) in a thread,
     while the scan moves to the next tile.  A failed write is raised by the next put() / flush()."""
@@ -824,10 +856,20 @@ class TileWriter:
     @staticmethod
     def write(job):
         import tifffile
-        tif, img, mdp, md = job
+        tif, img, mdp, md = job[:4]
         Path(tif).parent.mkdir(parents=True, exist_ok=True)
-        tifffile.imwrite(tif, img)
+        comp = job[5] if len(job) > 5 else None
+        if comp:                                        # (lossless: zlib level 1, ~68 % of the size, ~15 ms more)
+            tifffile.imwrite(tif, img, compression=comp, compressionargs={"level": 1})
+        else:
+            tifffile.imwrite(tif, img)
+        if len(job) > 4 and job[4]:                     # (tile_colour "raw": colour.jpg rendered here, before the metadata)
+            try:
+                render_raw_colour(img, **job[4])
+            except Exception:
+                pass                                    # (a picture for people only: never fails the tile)
         Path(mdp).write_text(md)
+
 
     def _run(self):
         while True:
@@ -850,6 +892,25 @@ class TileWriter:
         if self.err is not None:
             e, self.err = self.err, None
             raise RuntimeError(f"writing a tile failed: {e}")
+
+
+def render_raw_colour(raw, path, dark=128.0, wb=(1.0, 1.0, 1.0), level=0.204, quality=92):
+    """A raw Bayer tile (R at (0, 0)) as a colour picture for people (tile_colour "raw"): demosaiced, black level off,
+    white balance wb, scaled so the median green is `level` (linear; 0.204 -> ~0.49 after the tone curve, as the
+    camera's own pictures, colour_target), sRGB-like tone curve (gamma 1/2.2), written as JPEG."""
+    import cv2
+    from flakeid.mm import BAYER_CODE
+    a = np.asarray(raw)
+    if a.ndim != 2:
+        return
+    rgb = cv2.cvtColor(a, BAYER_CODE).astype(np.float32) - float(dark)
+    g = float(np.median(rgb[::8, ::8, 1]))
+    k = level / max(g * float(wb[1] or 1.0), 1.0)
+    rgb *= np.asarray([float(w or 1.0) * k for w in (tuple(wb) + (1.0, 1.0, 1.0))[:3]], np.float32)
+    np.clip(rgb, 0.0, 1.0, out=rgb)
+    out = (cv2.pow(rgb, 1.0 / 2.2) * 255.0 + 0.5).astype(np.uint8)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(path), cv2.cvtColor(out, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
 
 
 # ------------------------------------------------------------------------------------------------- the scanner
@@ -2619,6 +2680,208 @@ class Scanner:
                 return False
         return True
 
+    # ---- high-magnification tile scans (NiPS3: settings nips3_objective, scan_overlap, scan_focus_per_cm2, af_scan)
+    def scan_objective_for(self, material):
+        """The objective a piece's tiles are taken with when it is not the 10x: nips3_objective for NiPS3, else None."""
+        if str(material or "").lower() == "nips3":
+            o = str(getattr(self.s, "nips3_objective", "50x") or "50x").strip()
+            return None if o == "10x" else o
+        return None
+
+    def objective_geometry(self, obj):
+        """(M, (dx, dy, dz), how) of objective obj against the 10x: its pixel -> stage matrix, and the stage and focus
+        change that brings what is centred and in focus with the 10x under it (dz NaN: not known, found by a wide
+        autofocus).  Measured: objective_offsets (start screen "Objective offsets"), the focus calibration (zcal);
+        otherwise nominal: the 10x M scaled by the magnification, no XY offset (100x: offset_100x_um, focus_offset_um)."""
+        s = self.s
+        from .objoffsets import offset_between
+        mag = float(str(obj).lower().rstrip("x"))
+        how = []
+        e = (s.objective_offsets or {}).get(obj) or {}
+        Mn = np.asarray(self.M, float) / (RATIO_100X if obj == "100x" else mag / 10.0)
+        if e.get("M"):
+            M = np.asarray(e["M"], float)
+            how.append("pixel size measured (objective_offsets)")
+            sx, sy = float(np.hypot(*M[:, 0])), float(np.hypot(*M[:, 1]))
+            if abs(sy / max(sx, 1e-9) - 1.0) > 0.03:
+                # (the objective offsets tool's pixel calibration came out 10 % too large in Y for the 50x on
+                # 2026-11-23 (0.129 against 0.117 um, the tiles' own overlaps): its rows then left 8 um gaps)
+                self.say(f"  WARNING: the measured {obj} pixel is {sx:.4f} x {sy:.4f} um (X / Y differ by "
+                         f"{abs(sy / sx - 1) * 100:.0f} %): not used, the nominal {abs(np.linalg.det(Mn)) ** 0.5:.4f} um instead")
+                M = Mn
+                how[-1] = "pixel size nominal (the measured one is not square)"
+        else:
+            M = np.asarray(self.M, float) / (RATIO_100X if obj == "100x" else mag / 10.0)
+            how.append("pixel size nominal (10x / magnification)")
+        d = offset_between(s, "10x", obj)
+        if d is not None:
+            dx, dy, dz = (float(v) for v in d)
+            how.append("XY and focus offset measured (objective_offsets)")
+        else:
+            dx, dy = (float(OFFSET_100X[0]), float(OFFSET_100X[1])) if obj == "100x" else (0.0, 0.0)
+            dz = NAN
+            how.append("XY offset " + ("offset_100x_um" if obj == "100x" else "NOT measured (0, 0: run Objective offsets)"))
+            zc = getattr(self.core, "zcal", None) or {}
+            F = zc.get("focus") or {}
+            if obj in F and "10x" in F:
+                dz = float(F[obj]) - float(F["10x"])
+                how.append("focus offset from the focus calibration")
+            elif obj == "100x" and s.focus_offset_um == s.focus_offset_um:
+                dz = float(s.focus_offset_um)
+                how.append("focus offset focus_offset_um")
+            else:
+                how.append("focus offset not known (a wide autofocus at the first point)")
+        return M, (dx, dy, dz), "; ".join(how)
+
+    def field_of(self, M):
+        M = np.asarray(M, float)
+        return abs(M[0, 0]) * self.W + abs(M[0, 1]) * self.H, abs(M[1, 0]) * self.W + abs(M[1, 1]) * self.H
+
+    def scan_objective_focus(self, obj, off, FX, FY, poly):
+        """With objective obj in: the focus points measured again (scan_focus_per_cm2 of the area, at least 5, spread
+        over poly; each at the 10x surface + the focus offset, autofocus af_scan; nothing to focus on: up to three
+        fields aside), and the tile surface set from them (smooth surface through 5 or more, else the plane).  Points
+        are in 10x stage coordinates (the scan's own).  Returns the focus offset used (median of point - 10x surface)."""
+        s = self.s
+        dx, dy, dz = off
+        z10 = self.z_surf
+        area = polygon_area_um2(poly)
+        n = max(5, int(math.ceil(float(s.scan_focus_per_cm2) * area / 1e8 - 1e-9)))
+        fq = polygon_focus_grid(poly, n, start=(self.X0, self.Y0))
+        self.say(f"  {obj} focus points: {len(fq)} spread over the piece ({float(s.scan_focus_per_cm2):g} per cm2, at least 5), autofocus")
+        pts, offs = [], []
+        wide = (30.0, 1.5, 2.0, 0.25, 0.9)
+        self._scan_exp_set = False
+        self.exp10 = self.core.getExposure()
+        self._af_chan = "green"                          # (NiPS3's contrast is in green; the 100x red rule is for the 100x)
+        try:
+            tq = time.time()
+            for k, (qx, qy) in enumerate(fq):
+                self.pause_point()
+                left = (time.time() - tq) / k * (len(fq) - k) if k else None
+                self.ui.progress(self, f"{s.name}: {obj} focus point {k + 1} / {len(fq)}"
+                                 + (f", about {dur(left)} left of them; then the {obj} tiles" if left is not None else ""))
+                qx, qy = self.clamp_reach(qx, qy)
+                found = None
+                for ex, ey in ((0, 0), (1, 0), (-1, 0), (0, 1)):
+                    px_, py_ = qx + ex * FX, qy + ey * FY
+                    if not self.reachable(px_ + dx, py_ + dy):
+                        continue
+                    o = float(np.median(offs)) if offs else (dz if dz == dz else 0.0)
+                    zp = z10(px_, py_) + o
+                    self.move_to(px_ + dx, py_ + dy)
+                    self.set_z(zp - s.af_backlash_um); self.set_z(zp)
+                    if not getattr(self, "_scan_exp_set", False):
+                        # (this objective's own exposure, once, at its first point: the 10x one would leave its tiles
+                        # too dark or saturated; a little defocus does not change the level)
+                        self._scan_exp_set = True
+                        self.say(f"  {obj} exposure (10x: {f3(self.core.getExposure())} ms):")
+                        self.check_exposure(True)
+                        try:                            # (the substrate's level: the analysis picks its flat-field tiles by it)
+                            if getattr(self, "scan_obj", None) is not None:
+                                self.scan_obj["substrate_level"] = round(float(self.frame_level()[0]), 4)
+                        except Exception:
+                            pass
+                    r = self.autofocus(zp, tuple(s.af_scan) if (offs or dz == dz) else wide)
+                    if r[2]:
+                        found = (px_, py_, self.z_read())
+                        break
+                    self.say(f"    {obj} focus point {k + 1}: no focus at {f1(px_)}, {f1(py_)}" + ("; a field aside" if (ex, ey) != (0, 1) else ""))
+                if found is None:
+                    self.say(f"  {obj} focus point {k + 1}: autofocus failed, point skipped")
+                    continue
+                pts.append(found)
+                offs.append(found[2] - z10(found[0], found[1]))
+                self.say(f"  {obj} focus point {k + 1}: {f1(found[0])}, {f1(found[1])} -> Z {f3(found[2])} ({f3(offs[-1])} um from the 10x surface)")
+        finally:
+            self._af_chan = None
+        if len(pts) >= 5:
+            pts, dropped = local_outliers(pts, s.focus_outlier_um, s.polygon_focus_smoothing)
+            for d in dropped:
+                self.say(f"  {obj} focus point at {f1(d[0])}, {f1(d[1])} left out: {f1(d[3])} um off the surface through its neighbours")
+        if len(pts) >= 3:
+            pl = fit_plane_any(pts)
+            if pl is not None:
+                self.fa, self.fb, self.fc = pl
+            P = np.asarray(pts)
+            rms = float(np.sqrt(np.mean((P[:, 2] - (self.fa * P[:, 0] + self.fb * P[:, 1] + self.fc)) ** 2)))
+            self.FQ = None
+            self.FS = smooth_surface(pts, s.polygon_focus_smoothing) if len(pts) >= 5 else None
+            self.say(f"  {obj} focus: {len(pts)} points, plane rms {f3(rms)} um"
+                     + (" (tiles follow a smooth surface through them)" if self.FS is not None else " (tiles follow the plane)")
+                     + ("  WARNING: more than the depth of field (~1 um at 50x): check the tiles' sharpness" if rms > 0.5 else ""))
+            self.scan_focus_points = [list(map(float, p)) for p in pts]
+        else:
+            o = float(np.median(offs)) if offs else (dz if dz == dz else 0.0)
+            self.fc += o
+            if self.FS is not None:
+                f0 = self.FS
+                self.FS = lambda x, y, f0=f0, o=o: f0(x, y) + o
+            self.say(f"  WARNING: only {len(pts)} {obj} focus points: the 10x surface {f3(o)} um shifted is used for the tiles")
+            self.scan_focus_points = [list(map(float, p)) for p in pts]
+        return float(np.median(offs)) if offs else (dz if dz == dz else 0.0)
+
+    def back_to_10x(self, so):
+        """After a high-magnification tile scan (or its failure): the focus lowered by nosepiece_retract_um, the 10x
+        turned in, the piece's 10x focus surface back (the next piece and the stage moves expect the 10x)."""
+        s = self.s
+        try:
+            back = float(getattr(s, "nosepiece_retract_um", 0) or 0)
+            if back > 0 and getattr(self, "has_z", False):
+                z = self.z_read() - back
+                self.z_write(z); self.core.waitForDevice(self.zdev)
+                self.say(f"  focus lowered by {f1(back)} um (to Z {f1(z)}) before the nosepiece turns back from the {so}")
+            if self.wait_objective("10x", "Put the 10x objective back in (the window closes by itself when it is in).") is False:
+                self.say("  WARNING: the 10x objective was not put back in")
+        except Exception as e:
+            self.say(f"  WARNING: going back to the 10x objective failed ({e})")
+        self.view_scale = 1.0
+        e10 = getattr(self, "exp10", None)
+        if e10:                                         # (the 10x exposure back: the next piece's frames and edges)
+            try:
+                self.stream_off()
+                self.core.setExposure(e10); self.core.waitForDevice(self.core.getCameraDevice())
+                self.say(f"  exposure back to the 10x one: {f3(e10)} ms")
+            except Exception as e:
+                self.say(f"  WARNING: the 10x exposure not set back ({e})")
+            self.exp10 = None
+        sv = getattr(self, "surf10", None)
+        if sv is not None:
+            self.fa, self.fb, self.fc, self.FQ, self.FS, self.Z0 = sv
+            self.surf10 = None
+        if getattr(self, "has_z", False):
+            try:
+                self.set_z(self.z_at(self.X0, self.Y0))
+            except Exception:
+                pass
+
+    def tile_bytes(self):
+        """About how much one saved tile takes: the TIFF, its colour.jpg (save_colour), metadata."""
+        try:
+            bpp = int(self.core.getBytesPerPixel())
+        except Exception:
+            bpp = 2
+        tif = self.W * self.H * (2 if bpp == 2 else 4 if bpp == 4 else bpp)
+        if getattr(self, "scan_obj", None) and str(getattr(self.s, "tile_compression", "") or ""):
+            tif *= 0.70                                  # (zlib: 68 % of the raw frame on the glovebox 50x tiles)
+        col = (0.9e6 if getattr(self.s, "save_colour", False) and str(getattr(self.s, "tile_colour", "raw")).lower() != "off" else 0)
+        return int(tif + col + 5e3)
+
+    def disk_check(self, folder, need_bytes, what):
+        """Before a scan: enough free space for need_bytes plus min_free_gb?  Asked when not (Stop: the piece fails)."""
+        try:
+            free = shutil.disk_usage(str(folder)).free
+        except OSError:
+            return
+        keep = float(getattr(self.s, "min_free_gb", 0) or 0) * 1e9
+        self.say(f"  disk: {free / 1e9:.1f} GB free at {folder}, {what} needs about {need_bytes / 1e9:.1f} GB")
+        if free - need_bytes < keep:
+            msg = (f"Only {free / 1e9:.1f} GB free at {folder}; {what} needs about {need_bytes / 1e9:.1f} GB "
+                   f"(and {keep / 1e9:g} GB are kept free).  A full disk stops the scan halfway.")
+            self.say("  WARNING: " + msg)
+            if self.ui.confirm("Disk space", msg + "\n\nFree some space first, or scan anyway?", ("Stop", "Scan anyway")) != 1:
+                raise self.fail("not enough disk space for the tiles")
+
     def tile_needed(self, tx, ty):
         FX, FY, mg = self.FOVX, self.FOVY, self.s.margin_um
         if self.polygon is not None:                # (a scan area drawn by hand: every field that overlaps it)
@@ -2705,8 +2968,16 @@ class Scanner:
                 self.z_limit_hit(self.z_cmd, zr, f"tile {label}")
             elif cached and not isnan(self.z_cmd) and abs(zr - self.z_cmd) > 0.5:
                 self.say(f"    WARNING: the focus drive reads {f3(zr)} um, it was sent to {f3(self.z_cmd)} um")
-        self.last_pic = dict(frame=img, x=float(xy[0]), y=float(xy[1]), z=float(zr), hundred=False, what=f"10x tile {label}")
-        self.save_colour(Path(d) / "colour.jpg")
+        self.last_pic = dict(frame=img, x=float(xy[0]), y=float(xy[1]), z=float(zr), hundred=False,
+                             what=f"{getattr(self, 'tile_objective', '') or '10x'} tile {label}")
+        tc = str(getattr(self.s, "tile_colour", "camera") or "camera").lower()
+        colour = None
+        if getattr(self.s, "save_colour", False):
+            if tc == "raw" and np.asarray(img).ndim == 2:
+                colour = dict(path=str(Path(d) / "colour.jpg"), dark=float(getattr(self, "DARK", 0.0) or 0.0),
+                              wb=tuple(getattr(self.s, "wb_gains", ()) or (1.0, 1.0, 1.0)))
+            elif tc != "off":
+                self.save_colour(Path(d) / "colour.jpg")       # (the camera's own; nothing without colourImage)
         fm = {"Label": label, "GridCol": int(col), "GridRow": int(row), "XPositionUm": xy[0], "YPositionUm": xy[1],
               "Objective": getattr(self, "tile_objective", ""),
               "ZPositionUm": zr, "ZPositionDrive": zr * self.z_scale if self.has_z else 0,
@@ -2728,7 +2999,8 @@ class Scanner:
         md = {"Summary": {"Source": f"flakeid.scope {VERSION}", "Width": self.W, "Height": self.H,
                           "PixelType": "GRAY16" if img.ndim == 2 else "RGB32", "Z_SCALE": self.z_scale},
               f"Metadata-Default/{tif}": fm}
-        job = (str(Path(d) / tif), np.array(img, copy=True), str(Path(d) / "metadata.txt"), json.dumps(md, indent=1))
+        comp = (str(getattr(self.s, "tile_compression", "") or "").lower() or None) if getattr(self, "scan_obj", None) else None
+        job = (str(Path(d) / tif), np.array(img, copy=True), str(Path(d) / "metadata.txt"), json.dumps(md, indent=1), colour, comp)
         if background:
             if self.writer is None:
                 self.writer = TileWriter()
@@ -2744,6 +3016,7 @@ class Scanner:
         if fn is None or not getattr(self.s, "save_colour", False):
             return
         t_op = time.time()
+        rgb = None
         try:
             import cv2
             rgb = fn(self.objective()[1] or None)
@@ -2757,6 +3030,29 @@ class Scanner:
                 self._colour_warned = True
                 self.say(f"    (colour picture not saved: {type(e).__name__}: {e})")
         self.op("colour pictures", t_op)
+        return rgb
+
+    def save_stream(self, path, rgb, obj):
+        """A copy of a colour picture (RGB) as Olympus Stream saves its pictures (setting stream_pictures): turned as
+        Stream shows the camera (stream_rotate_180), its "Magnification" label and boxed scale bar (stream_look), so it
+        can be put beside Stream's own pictures: nothing else drawn on it.  The plain picture stays as it is (the
+        analysis reads it).  Never stops a run."""
+        if rgb is None or not getattr(self.s, "stream_pictures", False):
+            return
+        try:
+            import cv2
+            from .stream_look import stream_look
+            cache = self.__dict__.setdefault("_stream_px", {})
+            if obj not in cache:
+                cache[obj] = float(abs(np.linalg.det(np.asarray(self.objective_geometry(obj)[0], float))) ** 0.5)
+            mag = float(str(obj).lower().rstrip("x"))
+            im = stream_look(cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2BGR), cache[obj], mag,
+                             rotate_180=bool(getattr(self.s, "stream_rotate_180", True)))
+            cv2.imwrite(str(path), im)                   # (.png, lossless, as Stream saves its pictures)
+        except Exception as e:
+            if not getattr(self, "_stream_warned", False):
+                self._stream_warned = True
+                self.say(f"    (Stream-style copy not saved: {type(e).__name__}: {e})")
 
     def save_image(self, path, img, info):
         import tifffile
@@ -2950,6 +3246,14 @@ class Scanner:
             self.say(traceback.format_exc())
         self.image_domains()
         self.remeasure_visit()                          # (remeasure flake coordinates: each flake visited)
+        try:
+            self.overview_5x()
+        except Stop:
+            raise
+        except Exception as e:                          # (pictures to find the flakes again: never fails the run)
+            import traceback
+            self.say(f"  WARNING: the 5x pictures failed ({type(e).__name__}: {e}); the 100x pictures are all kept")
+            self.say(traceback.format_exc())
         if s.mode == "targets":
             self.move_to(self.X0, self.Y0); self.set_z(self.Z0)
         if self.manifest:
@@ -3013,6 +3317,21 @@ class Scanner:
             centres = self.ui.ask_pieces(self)
             if not centres:
                 raise self.fail("cancelled")
+        # NiPS3 (2026-11-23): its chips are tiled with nips3_objective and analysed by flakeid.nips3 (small thin flakes,
+        # layer numbers from the contrast), no 100x step; a run is all NiPS3 or none (one analysis per run)
+        n_nips = sum(1 for cn in centres if str(cn[3]).lower() == "nips3")
+        self.nips3_run = n_nips > 0
+        if 0 < n_nips < len(centres):
+            raise self.fail(f"{n_nips} of the {len(centres)} pieces are NiPS3: scan NiPS3 chips in a run of their own "
+                            "(they are tiled with the high-magnification objective and analysed differently)")
+        if self.nips3_run:
+            s.scan10_only, s.scan10_analysis = not s.nips3_100x, True
+            s.domain_imaging = "no"
+            lay = list(getattr(s, "nips3_target_layers", None) or (1, 3))
+            self.say(f"  NiPS3: tiles with the {getattr(s, 'nips3_objective', '50x')} objective, analysed by flakeid.nips3; "
+                     + (f"then 100x pictures of the flakes with a {int(lay[0])}-{int(lay[-1])}L terrace of "
+                        f"{s.nips3_target_min_um2:g} um2 or more "
+                        f"(at most {int(s.nips3_max_targets)} per piece)" if s.nips3_100x else "no 100x step (nips3_100x off)"))
         # images go to a local folder (fast; the network share only gets the finished results); the folder chosen here
         # is where the results (viewers, records) are copied at the end
         run_dir = s.run_dir or s.local_root
@@ -3081,6 +3400,8 @@ class Scanner:
             return
         out = Path(s.results_dir or Path(s.local_root) / "results") / self.run_label
         out.mkdir(parents=True, exist_ok=True)
+        if getattr(self, "nips3_run", False):
+            return self.start_nips3_analysis(out)
         cmd = [sys.executable, "-m", "flakeid.live", str(self.run_dir), "-o", str(out), "--workers", str(s.analysis_workers),
                "--run", Path(self.manifest).name, "--min-targets", str(s.min_targets)]
         own = False                 # (another camera's profile with its own substrate anchors: the oxide from the colour)
@@ -3144,7 +3465,7 @@ class Scanner:
         logp = out / "analysis_log.txt"
         self.analysis_out = out
         try:
-            env = dict(os.environ, PYTHONUTF8="1")             # text files as UTF-8 (Windows defaults to cp1252)
+            env = analysis_env()                                # text files as UTF-8 (Windows defaults to cp1252)
             if len(tuple(getattr(s, "hbn_range_nm", ()) or ())) == 2:
                 env["FLAKEID_HBN_RANGE_NM"] = f"{float(s.hbn_range_nm[0]):g},{float(s.hbn_range_nm[1]):g}"
             if getattr(s, "real100", ""):
@@ -3173,6 +3494,29 @@ class Scanner:
             threading.Thread(target=self._follow_analysis, args=(logp,), daemon=True).start()
         except Exception as e:
             self.say(f"  WARNING: could not start the analysis ({e}); start it by hand: python -m flakeid.live {self.run_dir} ...")
+
+    def start_nips3_analysis(self, out):
+        """flakeid.nips3 following this run (NiPS3 pieces): each piece's tiles as they are written, its candidates
+        page when the piece is scanned; it ends once the run file says the scans are done."""
+        s = self.s
+        cmd = [sys.executable, "-m", "flakeid.nips3", str(self.run_dir), "-o", str(out), "--run", Path(self.manifest).name,
+               "--follow", "--workers", str(max(1, int(s.analysis_workers or 1))),
+               "--keep-raw", str(getattr(s, "nips3_keep_raw", "all") or "all")]
+        if s.nips3_100x:                                 # (its target lists for the 100x step; their pictures on its pages)
+            lay = list(getattr(s, "nips3_target_layers", None) or (1, 3))
+            cmd += ["--wait-100x", "--targets-min-um2", f"{float(s.nips3_target_min_um2):g}",
+                    "--max-targets", str(int(s.nips3_max_targets)), "--layers", str(int(lay[0])), str(int(lay[-1]))]
+        logp = out / "analysis_log.txt"
+        self.analysis_out = out
+        try:
+            env = analysis_env()
+            self.analysis = subprocess.Popen(cmd, stdout=open(logp, "a", encoding="utf-8"), stderr=subprocess.STDOUT,
+                                             cwd=str(Path(__file__).resolve().parents[2]), env=env)
+            self.say(f"  NiPS3 analysis on this PC: {' '.join(cmd[2:])}  (log {logp})")
+            import threading
+            threading.Thread(target=self._follow_analysis, args=(logp,), daemon=True).start()
+        except Exception as e:
+            self.say(f"  WARNING: could not start the NiPS3 analysis ({e}); run it by hand: python -m flakeid.nips3 {self.run_dir} -o {out}")
 
     def analysis_ended(self):
         """True once this PC's analysis has ended for good (not about to be started again after a crash)."""
@@ -3204,6 +3548,7 @@ class Scanner:
             for line in chunk.splitlines():
                 if "ERROR" in line:
                     last_error = line.strip()
+                self._nips3_seen(line)
                 if self._ana_line(A, line):
                     continue                             # (a progress line: the bar, not the log)
                 if any(k in line for k in keep) or line.startswith(("    ", "  File", "PermissionError", "OSError")):
@@ -3239,6 +3584,34 @@ class Scanner:
     # the progress bar while the run waits for the analysis at the end: what the export has written so far (one JPEG per
     # 100x picture, one PNG per IR picture in each chip's viewer folder) against what was taken (the image index files);
     # the log's progress lines come in batches from parallel worker processes, so they cannot say which chip is done
+    def _nips3_seen(self, line):
+        """A NiPS3 analysis progress line ("  <piece>: 316 tiles analysed, ..."): its count kept per piece with the time
+        it was read (self.nips3_prog[piece] = [(t, n), ...], the last 20 min), for the time-left estimates."""
+        m = re.search(r"(\S+): (\d+) tiles analysed", line)
+        if not m:
+            return
+        P = getattr(self, "nips3_prog", None)
+        if P is None:
+            P = self.nips3_prog = {}
+        h = P.setdefault(m.group(1), [])
+        now, n = time.time(), int(m.group(2))
+        if h and n < h[-1][1]:                           # (the analysis started again: a fresh history)
+            h.clear()
+        h.append((now, n))
+        while len(h) > 2 and now - h[0][0] > 1200:
+            h.pop(0)
+
+    def nips3_eta(self, name, total):
+        """(tiles analysed, their rate per s or None, time of the last new count) of a NiPS3 piece; None before any."""
+        h = (getattr(self, "nips3_prog", None) or {}).get(name)
+        if not h:
+            return None
+        t1, n1 = h[-1]
+        changed = next((t for t, n in h if n == n1), t1)
+        old = [(t, n) for t, n in h if t1 - t >= 60]
+        rate = (n1 - old[-1][1]) / (t1 - old[-1][0]) if old and n1 > old[-1][1] else None
+        return n1, rate, changed
+
     def _ana_line(self, A, line):
         """True for an analysis progress line ("  100x: writing images:  44% (7/16), ..."): kept out of the run log."""
         return bool(re.match(r"^\s*(.+?):\s+(\d+)% \((\d+)/(\d+)\)", line))
@@ -3306,6 +3679,8 @@ class Scanner:
         """What the analysis still does once the microscope work is over: the 100x export, or (10x scan only) the
         last pieces' analysis and viewers."""
         s = self.s
+        if getattr(self, "nips3_run", False):
+            return "NiPS3 analysis"
         if not s.scan10_only:
             return "100x export"
         return "10x analysis" if s.scan10_analysis else "10x viewers"
@@ -5127,8 +5502,24 @@ class Scanner:
         sizeX, sizeY, cx, cy, small = O["sizeX"], O["sizeY"], O["cx"], O["cy"], O["small"]
         corners, rot, pts, names, L = O["corners"], O["rot"], O["pts"], O["names"], O["L"]
 
-        # tile grid
-        stepX, stepY = self.FOVX * (1 - s.overlap), self.FOVY * (1 - s.overlap)
+        # tile grid (a high-magnification scan, nips3_objective: that objective's field and scan_overlap; the grid in
+        # the 10x stage coordinates as always, each tile taken at its position + the objective's XY offset)
+        so = self.scan_objective_for(pc.get("material")) if s.run_scan else None
+        self.scan_obj = None
+        FOV10 = (self.FOVX, self.FOVY)
+        if so:
+            Mso, offso, howso = self.objective_geometry(so)
+            FXs, FYs = self.field_of(Mso)
+            ovl = float(s.scan_overlap)
+            self.scan_obj = dict(objective=so, M=Mso.tolist(), offset_um=[offso[0], offso[1], offso[2] if offso[2] == offso[2] else None],
+                                 field_um=[FXs, FYs], overlap=ovl, how=howso)
+            self.say(f"  {so} tile scan: field {f1(FXs)} x {f1(FYs)} um ({f3(math.sqrt(abs(np.linalg.det(Mso))))} um per pixel), "
+                     f"overlap {round(ovl * 100)} %, offset from 10x {f1(offso[0])}, {f1(offso[1])} um, focus "
+                     + (f"{f1(offso[2])} um" if offso[2] == offso[2] else "to be found") + f"  ({howso})")
+            self.FOVX, self.FOVY = FXs, FYs             # (the grid and tile_needed; the 10x field put back below)
+        else:
+            ovl = s.overlap
+        stepX, stepY = self.FOVX * (1 - ovl), self.FOVY * (1 - ovl)
         C = np.asarray(corners)
         minx, maxx = C[:, 0].min() - s.margin_um, C[:, 0].max() + s.margin_um
         miny, maxy = C[:, 1].min() - s.margin_um, C[:, 1].max() + s.margin_um
@@ -5148,15 +5539,21 @@ class Scanner:
             nrow += 1
             if "+Y" in cl:
                 gy0 -= stepY
-        tiles = [[gx0 + c_ * stepX, gy0 + r * stepY, c_, r] for r in range(nrow) for c_ in range(ncol)
-                 if self.tile_needed(gx0 + c_ * stepX, gy0 + r * stepY)]
+        try:
+            tiles = [[gx0 + c_ * stepX, gy0 + r * stepY, c_, r] for r in range(nrow) for c_ in range(ncol)
+                     if self.tile_needed(gx0 + c_ * stepX, gy0 + r * stepY)]
+        finally:
+            FOVs = (self.FOVX, self.FOVY)
+            self.FOVX, self.FOVY = FOV10
         n_all = len(tiles)
-        tiles = [t for t in tiles if self.reachable(t[0], t[1])]
+        dxo, dyo = (self.scan_obj["offset_um"][0], self.scan_obj["offset_um"][1]) if so else (0.0, 0.0)
+        tiles = [t for t in tiles if self.reachable(t[0] + dxo, t[1] + dyo)]
         if len(tiles) < n_all:
             self.say(f"  {n_all - len(tiles)} tiles beyond the stage's travel {self.box_text()} left out")
         if not tiles:
             raise self.fail("no part of this chip is within the stage's travel")
-        self.say(f"  scan: {len(tiles)} tiles (grid {ncol} x {nrow}, overlap {round(s.overlap * 100)} %)"
+        self.say(f"  scan: {len(tiles)} tiles (grid {ncol} x {nrow}, overlap {round(ovl * 100)} %"
+                 + (f", objective {so}" if so else "") + ")"
                  + ("" if self.polygon is not None else f", {self.n_snaps} frames used to find the edges"))
 
         # focus surface
@@ -5346,6 +5743,31 @@ class Scanner:
         pc["n_focus10"] = len(fpts)                     # (the piece's 10x focus points: avram new1's manual 100x points / 3)
         for t in tiles:
             t.append(self.z_at(t[0], t[1]))
+        self.surf10 = None
+        if so:
+            # the scan objective in, its own focus points, the tiles' Z from them (the 10x surface kept to go back)
+            self.surf10 = (self.fa, self.fb, self.fc, self.FQ, self.FS, self.Z0)
+            self.set_phase(f"{so} focus points")
+            self.disk_check(Path(s.out_dir), len(tiles) * self.tile_bytes(), f"{len(tiles)} {so} tiles")
+            back = float(getattr(s, "nosepiece_retract_um", 0) or 0)
+            if self.wait_objective(so, f"Put in the {so} objective for the tile scan (the window closes by itself when it is in).") is False:
+                raise self.fail(f"cancelled: not on the {so} objective")
+            self.view_scale = 10.0 / float(so.rstrip("x"))      # (live view, pause: this objective's pixels)
+            poly = self.polygon if self.polygon is not None else [list(q) for q in corners]
+            try:
+                o = self.scan_objective_focus(so, offso, FOVs[0], FOVs[1], poly)
+            except BaseException:
+                if not self.stop_all:
+                    self.back_to_10x(so)
+                raise
+            self.scan_obj["focus_offset_used_um"] = o
+            if self.scan_obj["offset_um"][2] is None:
+                self.scan_obj["offset_um"][2] = round(o, 3)          # (found here: the tiles' focus offset from 10x)
+            self.Z0 = self.surf10[5] + o                # (z_at's max_dz_um window around this objective's focus)
+            for t in tiles:
+                t[4] = self.z_at(t[0], t[1])
+            zz = [t[4] for t in tiles]
+            self.say(f"  {so} tile Z from {f1(min(zz))} to {f1(max(zz))} um" + (f" (nosepiece retract {f1(back)} um before turns)" if back else ""))
 
         # output: .pos, chip.json, plan
         out = Path(s.out_dir)
@@ -5375,7 +5797,12 @@ class Scanner:
                        "sides": [dict({"type": ("line", "arc", "bounding")[self.side_type[e]], "point": [L[e][0], L[e][1]],
                                        "normal": [L[e][2], L[e][3]]}, **({"arc": list(self.arcs[e])} if self.side_type[e] == 1 else {}))
                                  for e in range(4)]})
-        js.update({"focus_points": [list(f) for f in fpts], "focus_plane": [self.fa, self.fb, self.fc], "focus_rms_um": focus_rms})
+        # (the 10x surface: with a high-magnification scan the scanner's fa/fb/fc are that objective's by now, so the
+        # kept 10x one, surf10; the chip file's focus_plane said 50x heights as 10x ones, 20261123_run_2)
+        pl10 = list(self.surf10[:3]) if getattr(self, "surf10", None) else [self.fa, self.fb, self.fc]
+        js.update({"focus_points": [list(f) for f in fpts], "focus_plane": pl10, "focus_rms_um": focus_rms})
+        if so:
+            self.scan_obj["focus_plane"] = [self.fa, self.fb, self.fc]   # (the tiles' own: that objective's heights)
         if self.FQ is not None:
             Q = self.FQ
             js["focus_surface"] = {"type": "quadratic", "coef_um_mm": list(Q[:6]), "centre": [Q[10], Q[11]], "box": list(Q[6:10])}
@@ -5387,12 +5814,21 @@ class Scanner:
             if self.core.hasProperty(cam, p):
                 js["camera"][k] = self.core.getProperty(cam, p)
         js.update({"M": self.M.tolist(), "field_um": [self.FOVX, self.FOVY], "overlap": s.overlap, "margin_um": s.margin_um, "n_tiles": len(tiles)})
+        if so:
+            # (the tiles' own objective: their pixel matrix, field, the XY / focus offset from 10x; the tiles' recorded
+            # stage positions are where this objective was, i.e. the 10x positions + offset_um[:2])
+            js["scan_objective"] = dict(self.scan_obj, focus_points=getattr(self, "scan_focus_points", []),
+                                        dark=float(getattr(self, "DARK", 0.0) or 0.0))
         (out / f"{s.name}_chip.json").write_text(json.dumps(js, indent=1))
         self.say(f"  wrote {pos} and {s.name}_chip.json")
         try:
+            if so:
+                self.FOVX, self.FOVY = FOVs
             self.draw_plan(tiles, corners, pts, fpts, sizeX, sizeY, rot, cx, cy, minx, maxx, miny, maxy)
         except Exception as e:
             self.say(f"  (plan image not drawn: {e})")
+        finally:
+            self.FOVX, self.FOVY = FOV10
         self.move_to(self.X0, self.Y0)
         if self.has_z:
             self.z_write(self.z_at(self.X0, self.Y0)); self.core.waitForDevice(self.zdev)
@@ -5407,39 +5843,107 @@ class Scanner:
                   "script_version": VERSION}
             if self.manifest:
                 sp["run_file"] = Path(self.manifest).name
+            if so:
+                sp["scan_objective"] = dict(self.scan_obj, dark=float(getattr(self, "DARK", 0.0) or 0.0),
+                                            wb_gains=list(getattr(s, "wb_gains", ()) or ()))
             (scan_dir / "scan_params.json").write_text(json.dumps(sp))
-            self.tile_objective = self.objective()[1]
+            self.tile_objective = self.objective()[1] or (so or "")
+            if not so:
+                self.disk_check(scan_dir, len(tiles) * self.tile_bytes(), f"{len(tiles)} tiles")
             self.say(f"  scanning {len(tiles)} tiles into {scan_dir} ({self.material} on {f1(self.oxide)} nm)"
                      + (f", objective {self.tile_objective}" if self.tile_objective else "") + " ...")
             t0 = time.time()
-            self.set_phase("10x tiles")
+            self.set_phase(f"{so} tiles" if so else "10x tiles")
             self._props = None
             ref = self.Z0 if isnan(self.zref) else self.zref
             nrb = max(1, int(s.tile_readback_every or 1))
-            for i, t in enumerate(tiles):
-                self.ui.check_stop(self)
-                self.pause_point()
-                zpre = t[4] - s.af_backlash_um
-                # the position read back on every nrb-th tile, the first and the last (the others as sent: a stage that
-                # stops arriving is still caught within nrb tiles; positions agree with the readback to ~0.1 um)
-                chk = i % nrb == 0 or i == len(tiles) - 1
-                if self.has_z and s.overlap_z_move and abs(zpre - ref) <= s.max_dz_um:
-                    self.move_to(t[0], t[1], z_pre=zpre, check=chk)        # backlash approach during the XY move
-                    self.set_z(t[4])
-                else:
-                    self.move_to(t[0], t[1], check=chk)
-                    if self.has_z:
-                        self.set_z(zpre); self.set_z(t[4])
-                lbl = f"Pos-{pad3(t[2])}_{pad3(t[3])}"
-                self.save_tile(scan_dir / lbl, i, lbl, t[2], t[3], background=s.background_save, cached=True if chk else "sent")
-                if (i + 1) % 25 == 0 or i == len(tiles) - 1:
-                    el = time.time() - t0
-                    self.say(f"    {i + 1} / {len(tiles)} tiles, {f1(el)} s, about {f1(el / (i + 1) * (len(tiles) - i - 1))} s left")
-                    self.ui.progress(self, f"{s.name}: tile {i + 1} / {len(tiles)}")
-            if self.writer is not None:
-                t_w = time.time()
-                self.writer.flush()                     # (raises if a write failed)
-                self.op("waiting for the tile writer", t_w)
+            keep = float(getattr(s, "min_free_gb", 0) or 0) * 1e9
+            # (high magnification: the focus checked every scan_refocus_every tiles, drift followed: tdz)
+            nref = int(getattr(s, "scan_refocus_every", 0) or 0) if (so and self.has_z) else 0
+            tdz, chk_due, chk_tries, n_chk = 0.0, False, 0, 0
+            resid = []                                  # (each check: the focus found minus the planned surface)
+            try:
+                for i, t in enumerate(tiles):
+                    self.ui.check_stop(self)
+                    self.pause_point()
+                    if keep > 0 and i % 50 == 0:          # (a full disk mid-scan: stopped here, with a clear reason)
+                        try:
+                            fr = shutil.disk_usage(str(scan_dir)).free
+                        except OSError:
+                            fr = None
+                        if fr is not None and fr < keep:
+                            raise self.fail(f"the disk is nearly full ({fr / 1e9:.1f} GB left at {scan_dir}): scan stopped at tile "
+                                            f"{i + 1} of {len(tiles)}")
+                    zt = t[4] + tdz
+                    zpre = zt - s.af_backlash_um
+                    # the position read back on every nrb-th tile, the first and the last (the others as sent: a stage that
+                    # stops arriving is still caught within nrb tiles; positions agree with the readback to ~0.1 um)
+                    chk = i % nrb == 0 or i == len(tiles) - 1
+                    tx, ty = t[0] + dxo, t[1] + dyo            # (a high-magnification scan: that objective's offset)
+                    if self.has_z and s.overlap_z_move and abs(zpre - ref) <= s.max_dz_um:
+                        self.move_to(tx, ty, z_pre=zpre, check=chk)        # backlash approach during the XY move
+                        self.set_z(zt)
+                    else:
+                        self.move_to(tx, ty, check=chk)
+                        if self.has_z:
+                            self.set_z(zpre); self.set_z(zt)
+                    lbl = f"Pos-{pad3(t[2])}_{pad3(t[3])}"
+                    self.save_tile(scan_dir / lbl, i, lbl, t[2], t[3], background=s.background_save, cached=True if chk else "sent")
+                    if nref > 0 and (i + 1) % nref == 0:
+                        chk_due, chk_tries = True, 0
+                    if chk_due and i < len(tiles) - 1:
+                        # a short autofocus here (the tile just taken): its offset from where the tiles are sent is the
+                        # drift since the focus points; nothing to focus on (bare substrate): the next tile is tried
+                        chk_tries += 1
+                        self._af_chan = "green"
+                        try:
+                            r = self.autofocus(zt, tuple(s.af_scan_check), extend=1)
+                        finally:
+                            self._af_chan = None
+                        if r[2]:
+                            d = self.z_read() - zt
+                            chk_due = False
+                            n_chk += 1
+                            if abs(d) > float(s.scan_refocus_max_um):
+                                self.say(f"    focus check at tile {i + 1}: {f3(d)} um off - more than scan_refocus_max_um, not used")
+                            else:
+                                # (the tiles follow the median of the last three checks, not one: a single check also
+                                # sees the chip's own shape between the focus points, +-0.7 um on 20261203_run_1 at
+                                # tiles 300 and 452, which a slow drift does not have)
+                                resid.append(d + tdz)
+                                new = float(np.median(resid[-3:]))
+                                moved = abs(new - tdz) > 0.15
+                                tdz = new if moved else tdz
+                                self.say(f"    focus check at tile {i + 1}: {f3(d)} um off; drift (median of the last "
+                                         f"{min(3, len(resid))} checks) {f3(new)} um" + (", the following tiles follow it" if moved else ""))
+                        elif chk_tries >= 10:
+                            chk_due = False
+                            self.say(f"    focus check: nothing to focus on in 10 tiles up to tile {i + 1}; next check later")
+                    if (i + 1) % 25 == 0 or i == len(tiles) - 1:
+                        el = time.time() - t0
+                        left = el / (i + 1) * (len(tiles) - i - 1)
+                        self.say(f"    {i + 1} / {len(tiles)} tiles, {f1(el)} s, about {dur(left)} left (tiles done about {clock(left)})")
+                        st = f"{s.name}: {so + ' ' if so else ''}tile {i + 1} / {len(tiles)}, about {dur(left)} left of the tiles (done about {clock(left)})"
+                        if so:                           # (NiPS3: the analysis follows; the 100x pictures come after it)
+                            self.__dict__.setdefault("nips3_tiles", {})[s.name] = len(tiles)
+                            e = self.nips3_eta(s.name, len(tiles))
+                            if e is not None:
+                                st += f"; analysis {e[0]} / {len(tiles)}"
+                                if e[1]:
+                                    fin = max(left, (len(tiles) - e[0]) / e[1])
+                                    st += f", results about {clock(fin)}, then the 100x pictures"
+                        self.ui.progress(self, st)
+                if self.writer is not None:
+                    t_w = time.time()
+                    self.writer.flush()                     # (raises if a write failed)
+                    self.op("waiting for the tile writer", t_w)
+                if nref > 0:
+                    self.say(f"  focus checks: {n_chk}; drift followed {f3(tdz)} um in all")
+                    if so and getattr(self, "scan_obj", None) is not None:
+                        self.scan_obj["focus_drift_um"] = round(tdz, 3)
+            finally:
+                if so and not self.stop_all:
+                    self.back_to_10x(so)
             self.move_to(self.X0, self.Y0)
             if self.has_z:
                 self.set_z(self.z_at(self.X0, self.Y0))
@@ -5622,6 +6126,7 @@ class Scanner:
         s, c = self.s, self.core
         self.stop_100x = False
         self.last_results = []
+        self.five_jobs = []                              # (each piece's imaged flakes, for the 5x pictures: overview_5x)
         for ji, job in enumerate(jobs):
             if self.stop_all or self.stop_100x:
                 break
@@ -5722,12 +6227,128 @@ class Scanner:
             if P["stop"]:
                 self.stop_100x = True
             self.last_results.extend(P["results"])
+            done = {}
+            for r in P["results"]:                       # (a retake replaces the first try: the last entry of a label)
+                done[r[3]] = r
+            self.five_jobs.append(dict(name=s.name, fi=fi, out_dir=str(out_dir), material=self.material,
+                                       flakes=[(float(r[0]), float(r[1]), r[3]) for r in done.values() if r[2]]))
         if self.focus_jumps:
             self.say("")
             self.say(f"  FOCUS JUMPS during the 100x imaging: {len(self.focus_jumps)}, {f3(sum(j['jump'] for j in self.focus_jumps))} um in all "
                      f"({', '.join(j['piece'] + ' ' + j['time'] for j in self.focus_jumps)}).  Each was a clear focus found twice, and the "
                      "flakes after it were focused from there.  The focus should not move by itself: check the focus drive (its coupling "
                      "on the focus knob slipping?) and the coarse-focus tension.")
+
+    def overview_5x(self):
+        """After the 100x pictures: one 5x picture around every flake that got one (overview_5x: "nips3" - NiPS3 pieces
+        only -, "all", "off"), to find it again by eye.  The nosepiece turns to the 5x once; flakes close together share
+        a picture (within the middle overview_5x_share of its field); each picture is taken at its field's 10x focus
+        surface + the 5x focus offset (objective_offsets: the 5x depth of field, ~25 um, needs no autofocus), with the
+        camera's colour picture.  <piece>_5x/<piece>_5x_NNN.jpg and <piece>_5x_index.csv (one row per flake: its
+        picture and pixel there, raw-frame orientation); the analysis marks the flakes on them for its page.  The 10x
+        is turned back in at the end."""
+        s = self.s
+        mode = str(getattr(s, "overview_5x", "off") or "off").lower()
+        jobs = [j for j in (getattr(self, "five_jobs", None) or []) if j["flakes"]
+                and (mode == "all" or (mode == "nips3" and str(j["material"]).lower() == "nips3"))]
+        if mode == "off" or not jobs or self.stop_all:
+            return
+        if not (s.objective_positions or {}).get("5x") or self.nose is None:
+            self.say("  5x pictures: no 5x objective position (objective_positions) or no nosepiece: skipped")
+            return
+        fn = getattr(self.core, "colourImage", None)
+        if fn is None:
+            self.say("  5x pictures: this camera has no colour picture: skipped")
+            return
+        M5, (dx, dy, dz), how = self.objective_geometry("5x")
+        if isnan(dz):
+            self.say("  5x pictures: the 5x focus offset is not known (start screen \"Objective offsets\" with the 5x): skipped")
+            return
+        Mi = np.linalg.inv(np.asarray(M5, float))
+        FX, FY = self.field_of(M5)
+        # (the target lists hold 100x stage positions - the 10x position + the 100x offset, as the analysis wrote
+        # them -: back to the 10x ones, which the 5x offset and the 10x focus surface are relative to)
+        _, (ox, oy, _), _ = self.objective_geometry("100x")
+        ox, oy = (0.0 if isnan(ox) else ox), (0.0 if isnan(oy) else oy)
+        jobs = [dict(j, flakes=[(fx - ox, fy - oy, lab) for fx, fy, lab in j["flakes"]]) for j in jobs]
+        share = float(getattr(s, "overview_5x_share", 0.6) or 0.6)
+        n_fl = sum(len(j["flakes"]) for j in jobs)
+        self.say("")
+        self.say(f"==== 5x pictures of the {n_fl} flakes imaged at 100x ({', '.join(how)}; field {f1(FX)} x {f1(FY)} um, "
+                 f"offset from the 10x {f1(dx)}, {f1(dy)}, focus {f1(dz)} um)")
+        self.set_phase("5x pictures")
+        if self.wait_objective("5x", "Put in the 5x objective for the pictures to find the flakes again (the window closes "
+                               "by itself when it is in).") is False:
+            self.say("  5x pictures cancelled")
+            return
+        t0, n_pic, n_done = time.time(), 0, 0
+        n_all = 0
+        plans = []
+        for j in jobs:                                  # (flakes into fields: greedy, each field around its first flake)
+            left = sorted(j["flakes"], key=lambda f: (f[0], f[1]))
+            groups = []
+            while left:
+                f0 = left[0]
+                g = [f for f in left if abs(f[0] - f0[0]) <= share * FX / 2 and abs(f[1] - f0[1]) <= share * FY / 2]
+                g = [f for f in g if abs(f[0] - np.mean([q[0] for q in g])) <= share * FX / 2
+                     and abs(f[1] - np.mean([q[1] for q in g])) <= share * FY / 2] or [f0]
+                left = [f for f in left if f not in g]
+                groups.append(g)
+            plans.append((j, groups))
+            n_all += len(groups)
+        try:
+            for j, groups in plans:
+                if self.stop_all:
+                    break
+                name, fi = j["name"], j["fi"]
+                if fi >= 0:                              # (the piece's own 10x focus surface)
+                    (self.fa, self.fb, self.fc), self.FQ = self.piece_focus[fi]
+                    self.FS = getattr(self, "piece_surface", {}).get(fi)
+                d = Path(j["out_dir"]) / f"{name}_5x"
+                d.mkdir(parents=True, exist_ok=True)
+                groups = self.in_short_order(groups, lambda g: (float(np.mean([f[0] for f in g])), float(np.mean([f[1] for f in g]))),
+                                             f"{name} 5x fields")
+                with open(d / f"{name}_5x_index.csv", "w", newline="", encoding="utf-8") as fh:
+                    w = csv.writer(fh)
+                    w.writerow(["file", "label", "x10_um", "y10_um", "stage_x_um", "stage_y_um", "z_um", "px", "py"])
+                    for k, g in enumerate(groups, 1):
+                        self.pause_point()
+                        cx, cy = float(np.mean([f[0] for f in g])), float(np.mean([f[1] for f in g]))
+                        xs = getattr(self, "xy_shift", None)
+                        sh = (float(xs[0]), float(xs[1])) if xs is not None and np.any(xs) else (0.0, 0.0)
+                        X, Y = cx + dx + sh[0], cy + dy + sh[1]
+                        z = float(self.z_surf(cx, cy)) + dz
+                        try:
+                            self.move_to(X, Y)
+                        except StageLimit as e:
+                            self.say(f"    5x field {k} ({', '.join(f[2] for f in g)}): beyond the stage's travel ({e}): skipped")
+                            continue
+                        self.set_z(z)
+                        rgb = fn("5x")
+                        fn_ = f"{name}_5x_{pad3(k)}.jpg"
+                        import cv2
+                        cv2.imwrite(str(d / fn_), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 92])
+                        # (a copy as Stream saves it: the picture as it is, Stream's label and scale bar, nothing more)
+                        self.save_stream(d / fn_.replace(".jpg", "_stream.png"), rgb, "5x")
+                        H, W = rgb.shape[:2]
+                        for fx, fy, lab in g:
+                            p = Mi @ np.array([fx + dx + sh[0] - X, fy + dy + sh[1] - Y]) + np.array([W / 2.0, H / 2.0])
+                            w.writerow([fn_, lab, f"{fx:.2f}", f"{fy:.2f}", f"{X:.2f}", f"{Y:.2f}", f"{z:.2f}", f"{p[0]:.1f}", f"{p[1]:.1f}"])
+                        fh.flush()
+                        n_pic += 1
+                        n_done += len(g)
+                        left_s = (time.time() - t0) / n_pic * (n_all - n_pic)
+                        self.ui.progress(self, f"5x pictures: {n_pic} / {n_all} ({n_done} of {n_fl} flakes), about {dur(left_s)} left")
+                self.say(f"  {name}: {len(groups)} 5x pictures of {len(j['flakes'])} flakes -> {d}")
+        finally:
+            self.say(f"  5x pictures: {n_pic} in {dur(time.time() - t0)}")
+            try:                                         # (the 10x back in, in focus where the stage is)
+                if self.wait_objective("10x", "Put the 10x objective back in (the window closes by itself when it is in).") is not False:
+                    st = self.stage_now()
+                    if st is not None:
+                        self.set_z(float(self.z_surf(st[0] - dx, st[1] - dy)))
+            except Exception as e:
+                self.say(f"  WARNING: the 10x not turned back in after the 5x pictures ({e})")
 
     def coord_dir(self):
         label = getattr(self, "run_label", None) or self.s.name
@@ -6160,7 +6781,7 @@ class Scanner:
         """Provisional list while the analysis finishes the piece, then the rest of the final list."""
         s = self.s
         final, partial = Path(job["csv"]), Path(str(job["csv"]).replace("_targets.csv", "_targets_partial.csv"))
-        t0, last_say, part_mtime = time.time(), 0.0, None
+        t0, last_say, last_log, part_mtime = time.time(), 0.0, 0.0, None
         ctl = P["ctl"]
 
         def new_only(batch):
@@ -6179,6 +6800,8 @@ class Scanner:
                 n = final.stat().st_size
                 time.sleep(1.0)
                 if final.exists() and final.stat().st_size == n:
+                    if last_say and getattr(self, "nips3_tiles", {}).get(s.name):
+                        self.ui.analysis_progress(self, "done", "")    # (the waiting bar off)
                     allt = self.read_targets(final, fi)
                     batch = new_only(allt)
                     cap_set = ("hbn_max_targets" if self.material == "hbn" else
@@ -6220,9 +6843,14 @@ class Scanner:
                 continue
             self.set_phase("100x: waiting for target lists")
             el = time.time() - t0
-            if el > s.targets_wait_s:
-                self.say(f"    gave up waiting for {final} after {f1(el)} s" + (f" ({len(P['imaged'])} flakes imaged from the provisional list)"
-                                                                               if P["imaged"] else ""))
+            # (a NiPS3 piece: its analysis reports its tiles; the wait gives up only after targets_wait_s without a new
+            # count - a large chip's analysis may finish more than an hour after its last tile)
+            ntot = getattr(self, "nips3_tiles", {}).get(s.name)
+            eta = self.nips3_eta(s.name, ntot) if ntot else None
+            quiet = time.time() - max(t0, eta[2]) if eta else el
+            if quiet > s.targets_wait_s:
+                self.say(f"    gave up waiting for {final} after {f1(el)} s" + (f" ({dur(quiet)} without analysis progress)" if eta else "")
+                         + (f" ({len(P['imaged'])} flakes imaged from the provisional list)" if P["imaged"] else ""))
                 return
             if self.analysis_ended():
                 time.sleep(2.0)
@@ -6232,9 +6860,19 @@ class Scanner:
                          f"not waiting for it; see {self.analysis_out / 'analysis_log.txt'}")
                 self.analysis = None
                 return
-            if time.time() - last_say > 60:
-                self.say(f"    waiting for the target list of {s.name} ({f1(el)} s)")
-                self.ui.progress(self, f"{s.name}: waiting for the target list ({int(el)} s)")
+            if time.time() - last_say > (20 if eta else 60):
+                if eta:
+                    n, rate = eta[0], eta[1]
+                    left = (ntot - n) / rate if rate else None
+                    what = (f"analysis {n} / {ntot} tiles" + (f", about {dur(left)} left (done about {clock(left)}), "
+                                                               "then the 100x pictures" if left is not None else ""))
+                    self.ui.analysis_progress(self, n / max(1, ntot), f"{s.name}: {what}")
+                else:
+                    what = f"{dur(el)}"
+                if time.time() - last_log > 60:
+                    self.say(f"    waiting for the target list of {s.name} ({what})")
+                    last_log = time.time()
+                self.ui.progress(self, f"{s.name}: waiting for the analysis ({what})")
                 last_say = time.time()
             time.sleep(1.0)
 
@@ -7782,7 +8420,8 @@ class Scanner:
                 "format": c.getProperty(cam, "Data format") if c.hasProperty(cam, "Data format") else "", "frames": nfr,
                 "bit_depth": fs, "bayer": "RGGB (R at top-left)"}
         self.save_image(img_dir / fn, im, info)
-        self.save_colour(img_dir / fn.replace(".tif", "_colour.png"))
+        rgb = self.save_colour(img_dir / fn.replace(".tif", "_colour.png"))
+        self.save_stream(img_dir / fn.replace(".tif", "_stream.png"), rgb, "100x")
         # the pause check's reference: the last focused picture; a predicted one (no autofocus at each flake) when there is
         # no focused 100x picture yet (2026-10-27: a pause at 100x had none, a coarse-knob change went unseen)
         lp = self.last_pic

@@ -23,7 +23,7 @@ Close Olympus Stream first: it holds the stage's port and the camera. From the p
 
 | command | what |
 |---|---|
-| `tools\bx53m\run_scanner.bat` | **the glovebox flake scanner**: thickness / size / cleanliness boxes, scan, sorted results ([glovebox_scanner.md](glovebox_scanner.md)) |
+| `tools\bx53m\run_scanner.bat` | **the glovebox flake scanner**: thickness / size / cleanliness boxes (NiPS3: layers), scan, sorted results; its *Live view...* and *Setup and calibration...* do everything below from the window ([glovebox_scanner.md](glovebox_scanner.md)) |
 | `tools\bx53m\run_flakeid.bat` | the original scan program (start screen) |
 | `tools\bx53m\run_flakeid.bat check` | opens every device as the scan program does and reports; **nothing moves** |
 | `tools\bx53m\run_flakeid.bat calibrate --write` | measures the pixel → stage matrix `M`; **moves the stage** by 40 µm in X and Y and back |
